@@ -11,6 +11,7 @@ from deepgram import DeepgramClient, DeepgramClientOptions, LiveTranscriptionEve
 from deepgram.clients.live.v1 import LiveOptions
 
 from utils.stt.safe_socket import KeepaliveConfig, SafeDeepgramSocket  # noqa: F401 — re-exported for backward compat
+from utils.metrics import DEEPGRAM_CIRCUIT_BREAKER_STATE
 from utils.stt.soniox_util import *
 from utils.stt.vad_gate import GatedDeepgramSocket
 import logging
@@ -298,8 +299,6 @@ class DeepgramCircuitBreaker:
             self._update_metric()
 
     def _update_metric(self):
-        from utils.metrics import DEEPGRAM_CIRCUIT_BREAKER_STATE
-
         DEEPGRAM_CIRCUIT_BREAKER_STATE.set(1 if self._state == "open" else 0)
 
 

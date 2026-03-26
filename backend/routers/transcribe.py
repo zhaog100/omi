@@ -1144,15 +1144,22 @@ async def _stream_handler(
                 if deepgram_socket is None:
                     _enter_stt_degraded_mode("Deepgram circuit breaker open")
                 elif has_speech_profile:
-                    deepgram_profile_socket = await process_audio_dg(
-                        stream_transcript,
-                        stt_language,
-                        sample_rate,
-                        1,
-                        model=stt_model,
-                        keywords=vocabulary[:100] if vocabulary else None,
-                        is_active=lambda: websocket_active,
-                    )
+                    try:
+                        deepgram_profile_socket = await process_audio_dg(
+                            stream_transcript,
+                            stt_language,
+                            sample_rate,
+                            1,
+                            model=stt_model,
+                            keywords=vocabulary[:100] if vocabulary else None,
+                            is_active=lambda: websocket_active,
+                        )
+                    except Exception as profile_err:
+                        # Profile socket failure is non-fatal — main socket is fine,
+                        # audio routes to main socket directly (no speaker ID benefit)
+                        logger.warning(
+                            f"DG profile socket failed (non-fatal, main socket OK): {profile_err} {uid} {session_id}"
+                        )
 
             # SONIOX
             elif stt_service == STTService.soniox:

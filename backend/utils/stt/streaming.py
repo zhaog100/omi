@@ -1,6 +1,7 @@
 import asyncio
 import os
 import random
+import threading
 import time
 from enum import Enum
 from typing import Callable, List, Optional
@@ -201,6 +202,115 @@ deepgram_nova3_languages = {
 
 # Supported values: soniox-stt-rt,dg-nova-3,dg-nova-2
 stt_service_models = os.getenv('STT_SERVICE_MODELS', 'dg-nova-3').split(',')
+
+
+# ---------------------------------------------------------------------------
+# Deepgram Circuit Breaker (pod-level singleton)
+# ---------------------------------------------------------------------------
+
+
+class DeepgramCircuitBreaker:
+    """Pod-level circuit breaker for Deepgram connection failures.
+
+    When consecutive connection failures reach failure_threshold, the breaker
+    opens and fast-fails all new connection attempts for reset_timeout_seconds.
+    Uses threading.Lock because connect_to_deepgram runs in a thread via
+    asyncio.to_thread.
+    """
+
+    def __init__(self, failure_threshold: int = 3, reset_timeout_seconds: float = 30.0):
+        self.failure_threshold = max(1, failure_threshold)
+        self.reset_timeout_seconds = max(0.0, reset_timeout_seconds)
+        self._state = "closed"  # "closed" or "open"
+        self._consecutive_failures = 0
+        self._opened_at_monotonic: Optional[float] = None
+        self._lock = threading.Lock()
+
+    def allow_request(self) -> bool:
+        with self._lock:
+            if self._state == "closed":
+                return True
+            elapsed = time.monotonic() - self._opened_at_monotonic
+            if elapsed >= self.reset_timeout_seconds:
+                self._state = "closed"
+                self._consecutive_failures = 0
+                self._opened_at_monotonic = None
+                self._update_metric()
+                logger.info("Deepgram circuit breaker -> CLOSED (reset timeout elapsed)")
+                return True
+            return False
+
+    def record_success(self):
+        with self._lock:
+            if self._consecutive_failures > 0 or self._state == "open":
+                logger.info(
+                    f"Deepgram circuit breaker: success (was {self._state}, {self._consecutive_failures} failures)"
+                )
+            self._consecutive_failures = 0
+            self._state = "closed"
+            self._opened_at_monotonic = None
+            self._update_metric()
+
+    def record_failure(self, error: Optional[Exception] = None):
+        with self._lock:
+            self._consecutive_failures += 1
+            logger.warning(
+                f"Deepgram circuit breaker: failure #{self._consecutive_failures}/{self.failure_threshold}"
+                f" error={error}"
+            )
+            if self._consecutive_failures >= self.failure_threshold and self._state == "closed":
+                self._state = "open"
+                self._opened_at_monotonic = time.monotonic()
+                self._update_metric()
+                logger.warning(
+                    f"Deepgram circuit breaker -> OPEN"
+                    f" ({self._consecutive_failures} consecutive failures, reset in {self.reset_timeout_seconds}s)"
+                )
+
+    def is_open(self) -> bool:
+        with self._lock:
+            if self._state == "closed":
+                return False
+            elapsed = time.monotonic() - self._opened_at_monotonic
+            if elapsed >= self.reset_timeout_seconds:
+                self._state = "closed"
+                self._consecutive_failures = 0
+                self._opened_at_monotonic = None
+                self._update_metric()
+                return False
+            return True
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "state": self._state,
+                "consecutive_failures": self._consecutive_failures,
+                "failure_threshold": self.failure_threshold,
+                "reset_timeout_seconds": self.reset_timeout_seconds,
+                "opened_at_monotonic": self._opened_at_monotonic,
+            }
+
+    def reset(self):
+        with self._lock:
+            self._state = "closed"
+            self._consecutive_failures = 0
+            self._opened_at_monotonic = None
+            self._update_metric()
+
+    def _update_metric(self):
+        from utils.metrics import DEEPGRAM_CIRCUIT_BREAKER_STATE
+
+        DEEPGRAM_CIRCUIT_BREAKER_STATE.set(1 if self._state == "open" else 0)
+
+
+deepgram_circuit_breaker = DeepgramCircuitBreaker(
+    failure_threshold=int(os.getenv('DEEPGRAM_CB_FAILURE_THRESHOLD', '3')),
+    reset_timeout_seconds=float(os.getenv('DEEPGRAM_CB_RESET_TIMEOUT_SECONDS', '30')),
+)
+
+
+def get_deepgram_circuit_breaker() -> DeepgramCircuitBreaker:
+    return deepgram_circuit_breaker
 
 
 def get_stt_service_for_language(language: str, multi_lang_enabled: bool = True):
@@ -434,19 +544,33 @@ async def connect_to_deepgram_with_backoff(
     retries=3,
     is_active: Optional[Callable[[], bool]] = None,
 ):
-    logger.info("connect_to_deepgram_with_backoff")
+    cb = get_deepgram_circuit_breaker()
+    logger.info(f"connect_to_deepgram_with_backoff (cb={cb.snapshot()['state']})")
     for attempt in range(retries):
         if is_active is not None and not is_active():
             logger.warning("Session ended, aborting Deepgram retry")
             return None
+
+        # Circuit breaker check — fast-fail when DG is known to be down
+        if cb.is_open():
+            logger.warning("Deepgram circuit breaker OPEN, returning None (degraded mode)")
+            return None
+
         try:
-            return await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 connect_to_deepgram, on_message, on_error, language, sample_rate, channels, model, keywords
             )
+            cb.record_success()
+            return result
         except Exception as error:
+            cb.record_failure(error)
             logger.error(f'An error occurred: {error}')
             if attempt == retries - 1:  # Last attempt
                 raise
+            # If breaker just tripped, don't waste time retrying
+            if cb.is_open():
+                logger.warning("Deepgram circuit breaker tripped during retries, returning None (degraded mode)")
+                return None
         backoff_delay = calculate_backoff_with_jitter(attempt)
         logger.warning(f"Waiting {backoff_delay:.0f}ms before next retry...")
         await asyncio.sleep(backoff_delay / 1000)  # Convert ms to seconds for sleep

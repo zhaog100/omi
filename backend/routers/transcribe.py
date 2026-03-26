@@ -1192,13 +1192,18 @@ async def _stream_handler(
                 return _create_speech_profile_loader_task(lambda: websocket_active, sample_rate)
             return None
 
-        except Exception as e:
-            logger.error(f"Initial processing error: {e} {uid} {session_id}")
+        except (ConnectionError, OSError, TimeoutError, ConnectionClosed) as e:
+            # Connection-specific failures — safe to degrade for DG
+            logger.error(f"Initial processing error (connection): {e} {uid} {session_id}")
             if stt_service == STTService.deepgram:
-                # Graceful degradation — keep client WS alive, attempt recovery
                 _enter_stt_degraded_mode(f"Initial DG connection failed: {e}")
                 return None
-            # Non-DG services: original behavior (close with 1011)
+            websocket_close_code = 1011
+            await websocket.close(code=websocket_close_code)
+            return None
+        except Exception as e:
+            # Non-connection failures (bugs, config errors) — hard fail
+            logger.error(f"Initial processing error: {e} {uid} {session_id}")
             websocket_close_code = 1011
             await websocket.close(code=websocket_close_code)
             return None
@@ -2577,6 +2582,11 @@ async def _stream_handler(
 
             chunk = bytes(stt_audio_buffer)
             stt_audio_buffer.clear()
+
+            # Pick up recovered DG socket from recovery loop (#6052)
+            if dg_socket is None and deepgram_socket is not None and not stt_degraded:
+                dg_socket = deepgram_socket
+                logger.info(f"flush_stt_buffer: picked up recovered DG socket {uid} {session_id}")
 
             # Use event-based routing instead of time-based
             profile_complete = speech_profile_complete.is_set()

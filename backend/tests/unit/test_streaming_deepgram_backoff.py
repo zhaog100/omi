@@ -1009,3 +1009,180 @@ def test_gated_socket_death_reason_delegates_none_when_alive():
         assert gated.death_reason is None
     finally:
         safe.finish()
+
+
+# ---------------------------------------------------------------------------
+# DeepgramCircuitBreaker tests (Issue #6052)
+# ---------------------------------------------------------------------------
+
+import threading
+import time
+from utils.stt.streaming import DeepgramCircuitBreaker, get_deepgram_circuit_breaker
+
+
+@pytest.fixture(autouse=True)
+def reset_cb():
+    """Reset the module-level circuit breaker before and after each test to prevent state leaks."""
+    cb = get_deepgram_circuit_breaker()
+    cb.reset()
+    yield cb
+    cb.reset()
+
+
+def test_cb_opens_after_consecutive_failures(reset_cb):
+    """Circuit breaker opens after failure_threshold consecutive failures."""
+    cb = DeepgramCircuitBreaker(failure_threshold=3, reset_timeout_seconds=60.0)
+    assert not cb.is_open()
+    cb.record_failure(Exception("f1"))
+    cb.record_failure(Exception("f2"))
+    assert not cb.is_open()
+    cb.record_failure(Exception("f3"))
+    assert cb.is_open()
+    assert not cb.allow_request()
+
+
+def test_cb_fast_fails_when_open(reset_cb):
+    """When open, allow_request returns False immediately."""
+    cb = DeepgramCircuitBreaker(failure_threshold=1, reset_timeout_seconds=999.0)
+    cb.record_failure(Exception("boom"))
+    assert cb.is_open()
+    assert not cb.allow_request()
+    snap = cb.snapshot()
+    assert snap["state"] == "open"
+    assert snap["consecutive_failures"] == 1
+
+
+def test_cb_resets_after_timeout(reset_cb):
+    """After reset_timeout_seconds, breaker closes and allows requests."""
+    cb = DeepgramCircuitBreaker(failure_threshold=1, reset_timeout_seconds=0.1)
+    cb.record_failure(Exception("fail"))
+    assert cb.is_open()
+    time.sleep(0.15)
+    assert not cb.is_open()
+    assert cb.allow_request()
+
+
+def test_cb_threshold_1_full_path(reset_cb):
+    """With threshold=1, a single failure opens, success closes."""
+    cb = DeepgramCircuitBreaker(failure_threshold=1, reset_timeout_seconds=0.05)
+    assert cb.allow_request()
+    cb.record_failure(Exception("fail"))
+    assert not cb.allow_request()
+    time.sleep(0.06)
+    assert cb.allow_request()
+    cb.record_success()
+    assert cb.allow_request()
+    assert cb.snapshot()["consecutive_failures"] == 0
+
+
+def test_cb_timeout_exact_edge():
+    """Breaker stays open just before timeout, closes right after."""
+    cb = DeepgramCircuitBreaker(failure_threshold=1, reset_timeout_seconds=30.0)
+    cb.record_failure(Exception("fail"))
+
+    # Mock monotonic: just before timeout
+    with patch('utils.stt.streaming.time.monotonic') as mock_mono:
+        mock_mono.return_value = cb._opened_at_monotonic + 29.999
+        assert cb.is_open()
+
+        # Right at timeout
+        mock_mono.return_value = cb._opened_at_monotonic + 30.0
+        assert not cb.is_open()
+
+
+def test_cb_concurrent_access_stress():
+    """Multiple threads recording failures concurrently don't corrupt state."""
+    cb = DeepgramCircuitBreaker(failure_threshold=50, reset_timeout_seconds=999.0)
+    barrier = threading.Barrier(10)
+
+    def record_failures():
+        barrier.wait()
+        for _ in range(10):
+            cb.record_failure(Exception("concurrent"))
+
+    threads = [threading.Thread(target=record_failures) for _ in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert cb._consecutive_failures == 100
+    assert cb.is_open()
+
+
+def test_cb_success_resets_failures(reset_cb):
+    """A single success resets consecutive failure count and closes breaker."""
+    cb = DeepgramCircuitBreaker(failure_threshold=5, reset_timeout_seconds=60.0)
+    cb.record_failure(Exception("f1"))
+    cb.record_failure(Exception("f2"))
+    assert cb.snapshot()["consecutive_failures"] == 2
+    cb.record_success()
+    assert cb.snapshot()["consecutive_failures"] == 0
+    assert cb.snapshot()["state"] == "closed"
+
+
+@pytest.mark.asyncio
+async def test_backoff_returns_none_when_cb_open(reset_cb):
+    """connect_to_deepgram_with_backoff returns None when circuit breaker is open."""
+    cb = get_deepgram_circuit_breaker()
+    # Force CB open
+    for _ in range(cb.failure_threshold):
+        cb.record_failure(Exception("force open"))
+    assert cb.is_open()
+
+    result = await connect_to_deepgram_with_backoff(
+        on_message=MagicMock(),
+        on_error=MagicMock(),
+        language='en',
+        sample_rate=16000,
+        channels=1,
+        model='nova-2-general',
+    )
+    assert result is None
+
+
+@pytest.mark.asyncio
+async def test_backoff_records_success_on_connect(reset_cb):
+    """Successful connect records success on the circuit breaker."""
+    cb = get_deepgram_circuit_breaker()
+    cb.record_failure(Exception("pre-fail"))
+    assert cb.snapshot()["consecutive_failures"] == 1
+
+    mock_conn = MagicMock()
+    with patch('utils.stt.streaming.connect_to_deepgram', return_value=mock_conn):
+        result = await connect_to_deepgram_with_backoff(
+            on_message=MagicMock(),
+            on_error=MagicMock(),
+            language='en',
+            sample_rate=16000,
+            channels=1,
+            model='nova-2-general',
+        )
+    assert result is mock_conn
+    assert cb.snapshot()["consecutive_failures"] == 0
+
+
+@pytest.mark.asyncio
+async def test_backoff_returns_none_when_cb_trips_during_retries(reset_cb):
+    """If CB trips mid-retry, function returns None instead of continuing retries."""
+    cb = get_deepgram_circuit_breaker()
+    # Set threshold=1 so first failure trips it
+    cb.failure_threshold = 1
+
+    async def fake_sleep(duration):
+        pass
+
+    with patch('utils.stt.streaming.connect_to_deepgram', side_effect=Exception("DG fail")), patch(
+        'utils.stt.streaming.asyncio.sleep', side_effect=fake_sleep
+    ):
+        result = await connect_to_deepgram_with_backoff(
+            on_message=MagicMock(),
+            on_error=MagicMock(),
+            language='en',
+            sample_rate=16000,
+            channels=1,
+            model='nova-2-general',
+            retries=5,
+        )
+    # Should return None (degraded) instead of raising
+    assert result is None

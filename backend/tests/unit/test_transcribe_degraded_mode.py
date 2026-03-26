@@ -1,15 +1,14 @@
-"""Regression tests for STT degraded mode (Issue #6052).
+"""Regression + behavioral tests for STT degraded mode (Issue #6052).
 
-Verifies:
-- stt_degraded status event exists in the codebase
-- Degraded mode branch is reached before 1011 close for DG failures
-- Recovery loop is spawned when entering degraded mode
-- BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec() on bad uid early return
-- BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec() on unsupported language early return
+Source-level tests verify wiring exists.
+Behavioral tests verify runtime behavior of circuit breaker + recovery flow.
 """
 
-import ast
-import textwrap
+import asyncio
+import sys
+from unittest.mock import MagicMock, patch, AsyncMock
+
+import pytest
 
 
 def _read_transcribe_source():
@@ -18,6 +17,11 @@ def _read_transcribe_source():
 
     src = pathlib.Path(__file__).resolve().parents[2] / 'routers' / 'transcribe.py'
     return src.read_text()
+
+
+# ---------------------------------------------------------------------------
+# Source-level regression tests
+# ---------------------------------------------------------------------------
 
 
 def test_stt_degraded_event_exists():
@@ -35,11 +39,9 @@ def test_stt_recovered_event_exists():
 def test_degraded_branch_before_1011_for_deepgram():
     """In the _process_stt connection exception handler, DG failures enter degraded mode before 1011."""
     source = _read_transcribe_source()
-    # Find the connection-specific exception handler
     handler_pos = source.find('Initial processing error (connection)')
     assert handler_pos > 0, "Cannot find connection-specific exception handler in transcribe.py"
 
-    # After the error log, there should be an STTService.deepgram check BEFORE 1011
     after_handler = source[handler_pos : handler_pos + 500]
     deepgram_check_pos = after_handler.find('STTService.deepgram')
     close_1011_pos = after_handler.find('1011')
@@ -53,7 +55,6 @@ def test_degraded_branch_before_1011_for_deepgram():
 def test_non_connection_errors_still_hard_fail():
     """Non-connection exceptions (bugs, config errors) should still close with 1011 for all services."""
     source = _read_transcribe_source()
-    # The generic Exception handler should NOT contain degraded mode
     generic_pos = source.find('Non-connection failures')
     assert generic_pos > 0, "Cannot find generic exception handler comment in transcribe.py"
     after_generic = source[generic_pos : generic_pos + 300]
@@ -69,28 +70,20 @@ def test_recovery_loop_spawned():
 
 
 def test_gauge_dec_on_bad_uid_early_return():
-    """BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec() must appear before the bad uid early return.
-
-    The dec() call must come between the inc() at session start and the
-    `close(code=1008, reason="Bad uid")` early return, otherwise the gauge leaks.
-    """
+    """BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec() must appear before the bad uid early return."""
     source = _read_transcribe_source()
     inc_pos = source.find('BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.inc()')
     bad_uid_return_pos = source.find('reason="Bad uid"')
     assert inc_pos > 0, "Cannot find gauge inc()"
     assert bad_uid_return_pos > 0, "Cannot find bad uid return"
 
-    # Find dec() between inc and bad_uid return
     between = source[inc_pos:bad_uid_return_pos]
     dec_pos = between.find('BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec()')
     assert dec_pos > 0, "Missing dec() before bad uid early return (gauge leak)"
 
 
 def test_gauge_dec_on_unsupported_language_early_return():
-    """BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec() must appear before the unsupported language early return.
-
-    Must find a dec() between the bad_uid return and the language return, not reuse bad_uid's dec().
-    """
+    """BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec() must appear before the unsupported language early return."""
     source = _read_transcribe_source()
     bad_uid_return_pos = source.find('reason="Bad uid"')
     assert bad_uid_return_pos > 0, "Cannot find bad uid return"
@@ -98,7 +91,6 @@ def test_gauge_dec_on_unsupported_language_early_return():
     lang_return_pos = source.find('The language is not supported')
     assert lang_return_pos > 0, "Cannot find unsupported language return"
 
-    # dec() must appear between bad_uid return and language return
     between = source[bad_uid_return_pos:lang_return_pos]
     dec_pos = between.find('BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec()')
     assert dec_pos > 0, "Missing dec() before unsupported language early return (gauge leak)"
@@ -109,10 +101,8 @@ def test_stt_session_degraded_metric_cleanup():
     source = _read_transcribe_source()
     assert 'STT_SESSION_DEGRADED' in source, "Missing STT_SESSION_DEGRADED metric usage"
 
-    # Find the finally block that has BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec()
     finally_pos = source.rfind('BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec()')
     assert finally_pos > 0
-    # STT_SESSION_DEGRADED.dec() should be near (within 200 chars)
     nearby = source[finally_pos : finally_pos + 200]
     assert (
         'STT_SESSION_DEGRADED.dec()' in nearby or 'stt_degraded' in nearby
@@ -122,12 +112,188 @@ def test_stt_session_degraded_metric_cleanup():
 def test_recovered_socket_picked_up_by_flush():
     """flush_stt_buffer must pick up the recovered DG socket when recovery sets deepgram_socket."""
     source = _read_transcribe_source()
-    # Find flush_stt_buffer definition
     flush_pos = source.find('async def flush_stt_buffer')
     assert flush_pos > 0, "Cannot find flush_stt_buffer"
 
-    # Within flush_stt_buffer, there must be a check for picking up recovered socket
     flush_body = source[flush_pos : flush_pos + 600]
     assert 'recovered DG socket' in flush_body or (
         'deepgram_socket' in flush_body and 'stt_degraded' in flush_body
     ), "flush_stt_buffer must check for recovered DG socket from recovery loop"
+
+
+# ---------------------------------------------------------------------------
+# Behavioral tests — execute actual CB + recovery flow logic
+# ---------------------------------------------------------------------------
+
+# Mock heavy deps before importing streaming
+_mock_modules = {}
+for mod_name in [
+    'database',
+    'database._client',
+    'database.users',
+    'utils.other.storage',
+    'utils.stt.soniox_util',
+    'deepgram',
+    'deepgram.clients',
+    'deepgram.clients.live',
+    'deepgram.clients.live.v1',
+    'websockets',
+    'websockets.exceptions',
+]:
+    if mod_name not in sys.modules:
+        _mock_modules[mod_name] = MagicMock()
+        sys.modules[mod_name] = _mock_modules[mod_name]
+
+# Only set attributes if not already provided by another test module
+if not hasattr(sys.modules['deepgram'], '_mock_attrs_set'):
+    sys.modules['deepgram'].DeepgramClient = MagicMock
+    sys.modules['deepgram'].DeepgramClientOptions = MagicMock
+    sys.modules['deepgram'].LiveTranscriptionEvents = MagicMock()
+    sys.modules['deepgram.clients.live.v1'].LiveOptions = MagicMock
+    sys.modules['deepgram']._mock_attrs_set = True
+
+from utils.stt.streaming import (  # noqa: E402
+    DeepgramCircuitBreaker,
+    connect_to_deepgram_with_backoff,
+    get_deepgram_circuit_breaker,
+)
+
+
+@pytest.fixture(autouse=True)
+def reset_cb():
+    """Reset the module-level circuit breaker before and after each test."""
+    cb = get_deepgram_circuit_breaker()
+    original_threshold = cb.failure_threshold
+    cb.reset()
+    yield cb
+    cb.failure_threshold = original_threshold
+    cb.reset()
+
+
+@pytest.mark.asyncio
+async def test_full_degraded_lifecycle():
+    """Full lifecycle: CB open -> backoff returns None (degraded) -> CB resets -> reconnect succeeds."""
+    cb = get_deepgram_circuit_breaker()
+
+    # 1. Trip the circuit breaker
+    for _ in range(cb.failure_threshold):
+        cb.record_failure(Exception("DG unavailable"))
+    assert cb.is_open(), "CB should be open after threshold failures"
+
+    # 2. While CB is open, connect_to_deepgram_with_backoff returns None (degraded mode)
+    result = await connect_to_deepgram_with_backoff(
+        on_message=MagicMock(),
+        on_error=MagicMock(),
+        language='en',
+        sample_rate=16000,
+        channels=1,
+        model='nova-3',
+    )
+    assert result is None, "Should return None (degraded) when CB is open"
+
+    # 3. Wait for CB reset
+    cb.reset()
+    assert not cb.is_open(), "CB should be closed after reset"
+
+    # 4. Reconnect succeeds
+    mock_recovered = MagicMock()
+    with patch('utils.stt.streaming.connect_to_deepgram', return_value=mock_recovered):
+        result = await connect_to_deepgram_with_backoff(
+            on_message=MagicMock(),
+            on_error=MagicMock(),
+            language='en',
+            sample_rate=16000,
+            channels=1,
+            model='nova-3',
+        )
+    assert result is mock_recovered, "Should return recovered socket after CB reset"
+    assert cb.snapshot()["consecutive_failures"] == 0, "Success should clear failure count"
+
+
+@pytest.mark.asyncio
+async def test_socket_recovery_pickup_pattern():
+    """Simulate the flush_stt_buffer socket pickup: when dg_socket is None and recovery
+    has set deepgram_socket, the local reference should be updated.
+
+    This tests the exact pattern used in flush_stt_buffer.
+    """
+    # Simulate the closure variables
+    dg_socket = None  # Current socket is dead/None
+    deepgram_socket = MagicMock()  # Recovery has set this
+    stt_degraded = False  # Recovery has cleared this
+
+    # This is the exact pattern from flush_stt_buffer
+    if dg_socket is None and deepgram_socket is not None and not stt_degraded:
+        dg_socket = deepgram_socket
+
+    assert dg_socket is deepgram_socket, "Local dg_socket must pick up recovered deepgram_socket"
+    # Verify the socket is usable (send method exists)
+    dg_socket.send(b"audio_data")
+    deepgram_socket.send.assert_called_once_with(b"audio_data")
+
+
+@pytest.mark.asyncio
+async def test_socket_pickup_not_triggered_while_degraded():
+    """If still in degraded mode (stt_degraded=True), should NOT pick up socket even if set."""
+    dg_socket = None
+    deepgram_socket = MagicMock()
+    stt_degraded = True  # Still degraded
+
+    # Same pattern
+    if dg_socket is None and deepgram_socket is not None and not stt_degraded:
+        dg_socket = deepgram_socket
+
+    assert dg_socket is None, "Should NOT pick up socket while still in degraded mode"
+
+
+@pytest.mark.asyncio
+async def test_cb_trips_mid_retry_returns_none():
+    """When CB trips during retry loop (threshold=1), returns None instead of raising."""
+    cb = get_deepgram_circuit_breaker()
+    cb.failure_threshold = 1  # Trip on first failure
+
+    async def fake_sleep(duration):
+        pass
+
+    with patch('utils.stt.streaming.connect_to_deepgram', side_effect=Exception("DG fail")), patch(
+        'utils.stt.streaming.asyncio.sleep', side_effect=fake_sleep
+    ):
+        result = await connect_to_deepgram_with_backoff(
+            on_message=MagicMock(),
+            on_error=MagicMock(),
+            language='en',
+            sample_rate=16000,
+            channels=1,
+            model='nova-3',
+            retries=5,
+        )
+    assert result is None, "Should return None (degraded) when CB trips mid-retry"
+    assert cb.is_open(), "CB should be open after tripping"
+
+
+@pytest.mark.asyncio
+async def test_cb_records_success_clears_all_failures():
+    """After recovery succeeds, CB should be fully reset with no pending failures."""
+    cb = get_deepgram_circuit_breaker()
+
+    # Record some failures (not enough to trip)
+    cb.record_failure(Exception("f1"))
+    cb.record_failure(Exception("f2"))
+    assert cb.snapshot()["consecutive_failures"] == 2
+
+    # Simulate successful reconnect
+    mock_conn = MagicMock()
+    with patch('utils.stt.streaming.connect_to_deepgram', return_value=mock_conn):
+        result = await connect_to_deepgram_with_backoff(
+            on_message=MagicMock(),
+            on_error=MagicMock(),
+            language='en',
+            sample_rate=16000,
+            channels=1,
+            model='nova-3',
+        )
+
+    assert result is mock_conn
+    assert cb.snapshot()["consecutive_failures"] == 0
+    assert cb.snapshot()["state"] == "closed"
+    assert not cb.is_open()

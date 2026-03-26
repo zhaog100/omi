@@ -1024,8 +1024,10 @@ from utils.stt.streaming import DeepgramCircuitBreaker, get_deepgram_circuit_bre
 def reset_cb():
     """Reset the module-level circuit breaker before and after each test to prevent state leaks."""
     cb = get_deepgram_circuit_breaker()
+    original_threshold = cb.failure_threshold
     cb.reset()
     yield cb
+    cb.failure_threshold = original_threshold
     cb.reset()
 
 

@@ -33,21 +33,32 @@ def test_stt_recovered_event_exists():
 
 
 def test_degraded_branch_before_1011_for_deepgram():
-    """In the _process_stt exception handler, DG failures should enter degraded mode, not close with 1011."""
+    """In the _process_stt connection exception handler, DG failures enter degraded mode before 1011."""
     source = _read_transcribe_source()
-    # Find the "Initial processing error" exception handler
-    handler_pos = source.find('Initial processing error')
-    assert handler_pos > 0, "Cannot find 'Initial processing error' in transcribe.py"
+    # Find the connection-specific exception handler
+    handler_pos = source.find('Initial processing error (connection)')
+    assert handler_pos > 0, "Cannot find connection-specific exception handler in transcribe.py"
 
     # After the error log, there should be an STTService.deepgram check BEFORE 1011
     after_handler = source[handler_pos : handler_pos + 500]
     deepgram_check_pos = after_handler.find('STTService.deepgram')
     close_1011_pos = after_handler.find('1011')
 
-    assert deepgram_check_pos > 0, "Missing STTService.deepgram check in exception handler"
+    assert deepgram_check_pos > 0, "Missing STTService.deepgram check in connection exception handler"
     assert (
         deepgram_check_pos < close_1011_pos
     ), "DG degraded mode check must appear before 1011 close code in the exception handler"
+
+
+def test_non_connection_errors_still_hard_fail():
+    """Non-connection exceptions (bugs, config errors) should still close with 1011 for all services."""
+    source = _read_transcribe_source()
+    # The generic Exception handler should NOT contain degraded mode
+    generic_pos = source.find('Non-connection failures')
+    assert generic_pos > 0, "Cannot find generic exception handler comment in transcribe.py"
+    after_generic = source[generic_pos : generic_pos + 300]
+    assert '1011' in after_generic, "Generic exception handler must still use 1011"
+    assert '_enter_stt_degraded_mode' not in after_generic, "Generic exceptions must not enter degraded mode"
 
 
 def test_recovery_loop_spawned():
@@ -106,3 +117,17 @@ def test_stt_session_degraded_metric_cleanup():
     assert (
         'STT_SESSION_DEGRADED.dec()' in nearby or 'stt_degraded' in nearby
     ), "STT_SESSION_DEGRADED cleanup must be in the finally block near BACKEND_LISTEN gauge dec"
+
+
+def test_recovered_socket_picked_up_by_flush():
+    """flush_stt_buffer must pick up the recovered DG socket when recovery sets deepgram_socket."""
+    source = _read_transcribe_source()
+    # Find flush_stt_buffer definition
+    flush_pos = source.find('async def flush_stt_buffer')
+    assert flush_pos > 0, "Cannot find flush_stt_buffer"
+
+    # Within flush_stt_buffer, there must be a check for picking up recovered socket
+    flush_body = source[flush_pos : flush_pos + 600]
+    assert 'recovered DG socket' in flush_body or (
+        'deepgram_socket' in flush_body and 'stt_degraded' in flush_body
+    ), "flush_stt_buffer must check for recovered DG socket from recovery loop"

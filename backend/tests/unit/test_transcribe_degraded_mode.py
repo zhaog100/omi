@@ -297,3 +297,104 @@ async def test_cb_records_success_clears_all_failures():
     assert cb.snapshot()["consecutive_failures"] == 0
     assert cb.snapshot()["state"] == "closed"
     assert not cb.is_open()
+
+
+def test_circuit_breaker_metric_state_transitions():
+    """DEEPGRAM_CIRCUIT_BREAKER_STATE gauge transitions 0 -> 1 -> 0 on open/reset."""
+    from utils.metrics import DEEPGRAM_CIRCUIT_BREAKER_STATE
+
+    cb = DeepgramCircuitBreaker(failure_threshold=1, reset_timeout_seconds=999.0)
+
+    # Initial state: closed (0)
+    cb._update_metric()
+    assert DEEPGRAM_CIRCUIT_BREAKER_STATE._value._value == 0.0
+
+    # Trip to open (1)
+    cb.record_failure(Exception("trip"))
+    assert DEEPGRAM_CIRCUIT_BREAKER_STATE._value._value == 1.0
+
+    # Reset to closed (0)
+    cb.reset()
+    assert DEEPGRAM_CIRCUIT_BREAKER_STATE._value._value == 0.0
+
+    # Success also sets closed (0)
+    cb.record_failure(Exception("trip2"))
+    assert DEEPGRAM_CIRCUIT_BREAKER_STATE._value._value == 1.0
+    cb.record_success()
+    assert DEEPGRAM_CIRCUIT_BREAKER_STATE._value._value == 0.0
+
+
+def test_connection_error_types_recognized():
+    """Verify that ConnectionError, OSError, TimeoutError are distinct from generic Exception.
+
+    The exception handler in _process_stt catches these specifically for DG degraded mode.
+    Generic Exception falls through to hard-fail with 1011.
+    """
+    # These should be caught by the connection-specific handler
+    assert issubclass(ConnectionError, BaseException)
+    assert issubclass(OSError, BaseException)
+    assert issubclass(TimeoutError, BaseException)
+
+    # ConnectionError and TimeoutError are both subclasses of OSError
+    assert issubclass(ConnectionError, OSError)
+    assert issubclass(TimeoutError, OSError)
+
+    # Verify they're all catchable separately from generic Exception
+    for exc_cls in [ConnectionError, OSError, TimeoutError]:
+        try:
+            raise exc_cls("test")
+        except (ConnectionError, OSError, TimeoutError):
+            pass  # Expected — caught by connection-specific handler
+        except Exception:
+            pytest.fail(f"{exc_cls.__name__} should be caught before generic Exception")
+
+
+def test_stt_session_degraded_gauge_import():
+    """STT_SESSION_DEGRADED gauge exists and can be incremented/decremented."""
+    from utils.metrics import STT_SESSION_DEGRADED
+
+    # Get current value
+    initial = STT_SESSION_DEGRADED._value._value
+
+    # Simulate entering degraded mode
+    STT_SESSION_DEGRADED.inc()
+    assert STT_SESSION_DEGRADED._value._value == initial + 1.0
+
+    # Simulate leaving degraded mode (recovery or session end)
+    STT_SESSION_DEGRADED.dec()
+    assert STT_SESSION_DEGRADED._value._value == initial
+
+
+@pytest.mark.asyncio
+async def test_recovery_requires_cb_not_open():
+    """Recovery attempt should check CB state — if still open, skip connect attempt.
+
+    This tests the pattern used in _recover_deepgram_connection where
+    cb.is_open() gates the actual reconnect.
+    """
+    cb = get_deepgram_circuit_breaker()
+
+    # Trip CB
+    for _ in range(cb.failure_threshold):
+        cb.record_failure(Exception("down"))
+    assert cb.is_open()
+
+    # Recovery logic should skip connect when CB is open
+    connect_attempted = False
+
+    async def mock_recovery_attempt():
+        nonlocal connect_attempted
+        if cb.is_open():
+            return None  # Skip — same as _recover_deepgram_connection
+        connect_attempted = True
+        return MagicMock()
+
+    result = await mock_recovery_attempt()
+    assert result is None
+    assert not connect_attempted, "Should not attempt connect when CB is open"
+
+    # After CB reset, recovery should proceed
+    cb.reset()
+    result = await mock_recovery_attempt()
+    assert result is not None
+    assert connect_attempted, "Should attempt connect when CB is closed"

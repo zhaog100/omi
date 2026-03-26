@@ -69,6 +69,15 @@ def test_recovery_loop_spawned():
     assert '_enter_stt_degraded_mode' in source, "Missing _enter_stt_degraded_mode function"
 
 
+def test_profile_socket_failure_is_non_fatal():
+    """Profile socket failure must not kill the main socket or enter degraded mode."""
+    source = _read_transcribe_source()
+    # Find the profile socket error handling
+    assert (
+        'profile socket failed (non-fatal' in source
+    ), "Profile socket failure must be caught separately and logged as non-fatal"
+
+
 def test_gauge_dec_on_bad_uid_early_return():
     """BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec() must appear before the bad uid early return."""
     source = _read_transcribe_source()

@@ -81,6 +81,8 @@ from utils.stt.streaming import (
     SPEECH_PROFILE_PADDING_DURATION,
     SPEECH_PROFILE_STABILIZE_DELAY,
     STTService,
+    calculate_backoff_with_jitter,
+    get_deepgram_circuit_breaker,
     get_stt_service_for_language,
     process_audio_dg,
     process_audio_soniox,
@@ -113,6 +115,7 @@ from utils.metrics import (
     PUSHER_CIRCUIT_BREAKER_REJECTIONS,
     PUSHER_CIRCUIT_BREAKER_STATE,
     PUSHER_SESSION_DEGRADED,
+    STT_SESSION_DEGRADED,
 )
 from utils.stt.speaker_embedding import (
     extract_embedding_from_bytes,
@@ -277,6 +280,7 @@ async def _stream_handler(
         include_speech_profile = False
 
     if not uid or len(uid) <= 0:
+        BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec()
         await websocket.close(code=1008, reason="Bad uid")
         return
 
@@ -320,6 +324,7 @@ async def _stream_handler(
         language, multi_lang_enabled=not single_language_mode
     )
     if not stt_service or not stt_language:
+        BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec()
         await websocket.close(code=1008, reason=f"The language is not supported, {language}")
         return
 
@@ -948,6 +953,70 @@ async def _stream_handler(
 
     vad_gate = None
 
+    # STT degraded mode state
+    stt_degraded = False
+    deepgram_recovery_task = None
+
+    def _enter_stt_degraded_mode(reason: str):
+        """Enter degraded STT mode — keep client WS alive, send status event, start recovery."""
+        nonlocal stt_degraded, deepgram_recovery_task
+        if stt_degraded:
+            return  # Already degraded
+        stt_degraded = True
+        STT_SESSION_DEGRADED.inc()
+        logger.warning(f"Entering STT degraded mode: {reason} {uid} {session_id}")
+        _send_message_event(
+            MessageServiceStatusEvent(
+                status="stt_degraded", status_text=f"Transcription temporarily unavailable: {reason}"
+            )
+        )
+        # Start recovery loop if not already running
+        if deepgram_recovery_task is None or deepgram_recovery_task.done():
+            deepgram_recovery_task = asyncio.create_task(_recover_deepgram_connection())
+
+    async def _recover_deepgram_connection():
+        """Background task: retry DG connection with backoff until success or session ends."""
+        nonlocal deepgram_socket, stt_degraded
+        max_recovery_attempts = 10
+        for attempt in range(max_recovery_attempts):
+            if not websocket_active:
+                logger.info(f"Session ended, stopping DG recovery {uid} {session_id}")
+                return
+            backoff_ms = calculate_backoff_with_jitter(attempt)
+            logger.info(
+                f"DG recovery attempt {attempt + 1}/{max_recovery_attempts}, backoff {backoff_ms:.0f}ms {uid} {session_id}"
+            )
+            await asyncio.sleep(backoff_ms / 1000)
+            if not websocket_active:
+                return
+            cb = get_deepgram_circuit_breaker()
+            if cb.is_open():
+                logger.info(f"DG circuit breaker still open, skipping attempt {uid} {session_id}")
+                continue
+            try:
+                new_socket = await process_audio_dg(
+                    stream_transcript,
+                    stt_language,
+                    sample_rate,
+                    1,
+                    preseconds=0,
+                    model=stt_model,
+                    keywords=vocabulary[:100] if vocabulary else None,
+                    is_active=lambda: websocket_active,
+                )
+                if new_socket is not None:
+                    deepgram_socket = new_socket
+                    stt_degraded = False
+                    STT_SESSION_DEGRADED.dec()
+                    logger.info(f"DG connection recovered {uid} {session_id}")
+                    _send_message_event(
+                        MessageServiceStatusEvent(status="stt_recovered", status_text="Transcription restored")
+                    )
+                    return
+            except Exception as e:
+                logger.warning(f"DG recovery attempt {attempt + 1} failed: {e} {uid} {session_id}")
+        logger.error(f"DG recovery exhausted {max_recovery_attempts} attempts {uid} {session_id}")
+
     def stream_transcript(segments):
         nonlocal realtime_segment_buffers
         # Note: DG timestamp remapping is handled inside GatedDeepgramSocket wrapper
@@ -1071,7 +1140,10 @@ async def _stream_handler(
                     vad_gate=vad_gate,
                     is_active=lambda: websocket_active,
                 )
-                if has_speech_profile:
+                # Circuit breaker returned None — enter degraded mode instead of failing
+                if deepgram_socket is None:
+                    _enter_stt_degraded_mode("Deepgram circuit breaker open")
+                elif has_speech_profile:
                     deepgram_profile_socket = await process_audio_dg(
                         stream_transcript,
                         stt_language,
@@ -1122,6 +1194,11 @@ async def _stream_handler(
 
         except Exception as e:
             logger.error(f"Initial processing error: {e} {uid} {session_id}")
+            if stt_service == STTService.deepgram:
+                # Graceful degradation — keep client WS alive, attempt recovery
+                _enter_stt_degraded_mode(f"Initial DG connection failed: {e}")
+                return None
+            # Non-DG services: original behavior (close with 1011)
             websocket_close_code = 1011
             await websocket.close(code=websocket_close_code)
             return None
@@ -2881,6 +2958,10 @@ async def _stream_handler(
         logger.error(f"Error during WebSocket operation: {e} {uid} {session_id}")
     finally:
         BACKEND_LISTEN_ACTIVE_WS_CONNECTIONS.dec()
+        if stt_degraded:
+            STT_SESSION_DEGRADED.dec()
+        if deepgram_recovery_task and not deepgram_recovery_task.done():
+            deepgram_recovery_task.cancel()
         if not use_custom_stt and last_usage_record_timestamp:
             transcription_seconds = int(time.time() - last_usage_record_timestamp)
             words_to_record = words_transcribed_since_last_record

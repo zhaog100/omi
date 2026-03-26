@@ -18,6 +18,9 @@ actor APIClient {
         return ""
     }
 
+    // Python backend URL — subscription and payment endpoints only exist here
+    var pythonBaseURL: String { "https://api.omi.me/" }
+
     let session: URLSession
     private let decoder: JSONDecoder
 
@@ -109,9 +112,11 @@ actor APIClient {
 
     func post<T: Decodable>(
         _ endpoint: String,
-        requireAuth: Bool = true
+        requireAuth: Bool = true,
+        customBaseURL: String? = nil
     ) async throws -> T {
-        let url = URL(string: baseURL + endpoint)!
+        let base = customBaseURL ?? baseURL
+        let url = URL(string: base + endpoint)!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.allHTTPHeaderFields = try await buildHeaders(requireAuth: requireAuth)
@@ -4460,7 +4465,7 @@ struct Person: Codable, Identifiable {
 extension APIClient {
 
     func getUserSubscription() async throws -> UserSubscriptionResponse {
-        return try await get("v1/users/me/subscription")
+        return try await get("v1/users/me/subscription", customBaseURL: pythonBaseURL)
     }
 
     func createCheckoutSession(priceId: String) async throws -> CheckoutSessionResponse {
@@ -4472,11 +4477,11 @@ extension APIClient {
             }
         }
 
-        return try await post("v1/payments/checkout-session", body: Request(priceId: priceId))
+        return try await post("v1/payments/checkout-session", body: Request(priceId: priceId), customBaseURL: pythonBaseURL)
     }
 
     func createCustomerPortalSession() async throws -> CustomerPortalResponse {
-        return try await post("v1/payments/customer-portal")
+        return try await post("v1/payments/customer-portal", customBaseURL: pythonBaseURL)
     }
 
     /// Fetches all people for the current user

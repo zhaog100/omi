@@ -26,6 +26,16 @@ PUSHER_SESSION_DEGRADED = Gauge(
     'Number of sessions currently in degraded mode (pusher unavailable)',
 )
 
+DEEPGRAM_CIRCUIT_BREAKER_STATE = Gauge(
+    'deepgram_circuit_breaker_state',
+    'Deepgram circuit breaker state (0=closed, 1=open)',
+)
+
+STT_SESSION_DEGRADED = Gauge(
+    'stt_sessions_degraded',
+    'Number of sessions currently in degraded STT mode (Deepgram unavailable)',
+)
+
 
 def metrics_response() -> Response:
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
